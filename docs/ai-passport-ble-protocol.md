@@ -63,8 +63,9 @@ The optional message field is diagnostic and must not contain transcripts.
 
 | Device action | Host behavior |
 | --- | --- |
-| `UP` click while idle | Send `ptt_down` and begin capture |
-| `UP` click while capturing | Finish the current frame and send `ptt_up` |
+| `UP` press while idle | Begin capture and send `ptt_down` on key-down; releasing before 650 ms keeps the click-toggled capture running |
+| `UP` click while capturing | Finish the current frame and send `ptt_up` on release |
+| `UP` hold while idle | Capture began on key-down; releasing after 650 ms finishes the current frame and sends `ptt_up` |
 | `DOWN` click | `send_enter` |
 | `OK` click while a request is active | `session_cancel` |
 | `OK` click while idle | `delete_char` |
@@ -73,9 +74,11 @@ The optional message field is diagnostic and must not contain transcripts.
 
 The host keeps a request active through capture, ASR, post-processing, return,
 and paste, until it receives a terminal `session_state`. The firmware recognizes
-an `OK` long press at 650 ms.
+an `OK` long press at 650 ms. An idle `UP` press starts capture immediately; a
+release before 650 ms keeps the click-toggled capture running, while holding
+past 650 ms makes the release finish the current frame and send `ptt_up`.
 
-Short clicks are emitted on debounced key release, without waiting for the driver's 180 ms double-click window. Rapid consecutive taps are separate actions. Delayed single/double-click callbacks are ignored by Vokie. OK uses an independent 650 ms hold timer, including when held immediately after a short tap; releasing after a long action does not also delete a character. Presses that started before the host handshake or on another connection do not produce an action.
+OK and DOWN short actions are emitted on debounced key release, without waiting for the driver's 180 ms double-click window. UP starts capture on debounced key-down while idle and uses the elapsed time at release to distinguish a short press from a 650 ms hold. If capture cannot start because the device is busy, UP shows `Wait for result` on key-down. Rapid consecutive taps are separate actions. Vokie ignores delayed single and double-click callbacks. OK uses an independent 650 ms hold timer, including when held immediately after a short tap. Releasing after a long action does not also produce a short click. Presses that start before the host handshake or on another connection do not send host button events.
 
 ## Audio fragment envelope
 
@@ -123,7 +126,7 @@ ignores the final high pad nibble according to `sampleCount`.
 1. The host connects, validates MTU, and subscribes to Control and Audio.
 2. The device sends `hello`; after validation, the host sends idempotent
    `host_ready`.
-3. The user clicks `UP`; the device sends `ptt_down` and starts capture.
+3. The user presses or clicks `UP`; the device sends `ptt_down` and starts capture.
 4. The device sends audio frames in ascending sequence order.
 5. The user clicks `UP` again; the device finishes the current frame and sends
    `ptt_up` with the final sequence or the empty sentinel.

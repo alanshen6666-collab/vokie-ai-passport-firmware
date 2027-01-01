@@ -5,6 +5,7 @@
 #include "ui_status.h"
 #include "bsp_button.h"
 #include "button_gesture.h"
+#include "ptt_hold.h"
 #include "ble_tx_retry.h"
 #include "ble_capture_end.h"
 #include "ble_audio_mbuf.h"
@@ -65,6 +66,7 @@ static volatile bool s_recording;
 static volatile bool s_stop_requested;
 static volatile bool s_result_pending;
 static volatile bool s_finishing;
+static volatile bool s_hold_capture;
 static volatile uint32_t s_session;
 static volatile uint32_t s_control_seq;
 static volatile uint32_t s_button_seq;
@@ -381,6 +383,7 @@ static int finish_capture(uint32_t session, uint32_t epoch, uint32_t frames, con
     s_result_pending = true;
     s_recording = false;
     s_stop_requested = false;
+    s_hold_capture = false;
     const ble_capture_end_result_t result = ble_capture_end(&ops, error == NULL);
     device_diag_emit(DD_END_DELIVERY, session, error != NULL, result.notify_rc,
                      result.cancelled, result.disconnect_requested, result.disconnect_rc,
@@ -685,6 +688,36 @@ static void audio_task(void *arg)
     }
 }
 
+static bool capture_busy(void)
+{
+    return s_finishing || s_result_pending;
+}
+
+static void start_capture(uint32_t duration_ms)
+{
+    s_session = esp_random();
+    if (s_session == 0) s_session = 1;
+    s_control_seq = 0;
+    s_queued_frames = 0;
+    s_stop_requested = false;
+    s_stop_reason = DD_REASON_NONE;
+    device_diag_emit(DD_START_REQUEST, s_session, s_connection_epoch, duration_ms,
+                     diagnostic_flags(), 0, 0, 0, 0, 0);
+    s_hold_capture = true;
+    s_recording = true;
+    ui_status_set_state(UI_STATUS_RECORDING, "Listening");
+    if (s_audio_task) xTaskNotifyGive(s_audio_task);
+}
+
+static void stop_capture(uint32_t reason, uint32_t duration_ms)
+{
+    s_stop_reason = reason;
+    device_diag_emit(DD_STOP_REQUEST, s_session, s_stop_reason, s_queued_frames,
+                     diagnostic_flags(), s_connection_epoch, duration_ms, 0, 0, 0);
+    s_stop_requested = true;
+    ui_status_set_state(UI_STATUS_PROCESSING, "Processing");
+}
+
 static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
 {
     (void)user;
@@ -699,6 +732,7 @@ static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
     const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     const uint32_t context = host_is_ready() ? s_connection_epoch : 0;
     button_gesture_t *gesture = &s_button_gestures[button];
+    if (button == BSP_BTN_UP && edge == BUTTON_EDGE_PRESS && gesture->pressed) return;
     button_action_t action = button_gesture_update(gesture, edge, now_ms,
                                                    context, BUTTON_LONG_PRESS_MS);
     const uint32_t duration_ms = now_ms - gesture->started_ms;
@@ -706,10 +740,8 @@ static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
                      diagnostic_flags(), context, gesture->context, s_stop_reason);
     if (button == BSP_BTN_OK && event == BSP_BTN_PRESS) {
         // The driver's double-click state does not time a held second press.
-        // An independent one-shot keeps OK long-press valid after quick taps.
         (void)esp_timer_stop(s_ok_hold_timer);
-        esp_err_t err = esp_timer_start_once(s_ok_hold_timer,
-                                             BUTTON_LONG_PRESS_MS * 1000);
+        esp_err_t err = esp_timer_start_once(s_ok_hold_timer, BUTTON_LONG_PRESS_MS * 1000);
         if (err != ESP_OK) ESP_LOGW(TAG, "OK hold timer: %s", esp_err_to_name(err));
     } else if (button == BSP_BTN_OK && event == BSP_BTN_RELEASE) {
         (void)esp_timer_stop(s_ok_hold_timer);
@@ -722,37 +754,33 @@ static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
         default: break;
         }
     }
-    if (action == BUTTON_ACTION_NONE) return;
     if (button == BSP_BTN_UP) {
-        if (s_conn == NO_CONN || !s_host_ready || action != BUTTON_ACTION_CLICK) return;
-        // One toggle per short release, without the double-click wait.
-        if (!s_recording) {
-            if (s_finishing || s_result_pending) {
-                device_diag_emit(DD_START_BLOCKED, s_session, diagnostic_flags(),
-                                 s_connection_epoch, s_queued_frames, duration_ms, 0, 0, 0, 0);
-                ui_status_set_state(UI_STATUS_PROCESSING, "Wait for result");
-                return;
-            }
-            s_session = esp_random();
-            if (s_session == 0) s_session = 1;
-            s_control_seq = 0;
-            s_queued_frames = 0;
-            s_stop_requested = false;
-            s_stop_reason = DD_REASON_NONE;
-            device_diag_emit(DD_START_REQUEST, s_session, s_connection_epoch, duration_ms,
-                             diagnostic_flags(), 0, 0, 0, 0, 0);
-            s_recording = true;
-            ui_status_set_state(UI_STATUS_RECORDING, "Listening");
-            if (s_audio_task) xTaskNotifyGive(s_audio_task);
-        } else {
-            s_stop_reason = DD_REASON_UP;
-            device_diag_emit(DD_STOP_REQUEST, s_session, s_stop_reason, s_queued_frames,
-                             diagnostic_flags(), s_connection_epoch, duration_ms, 0, 0, 0);
-            s_stop_requested = true;
-            ui_status_set_state(UI_STATUS_PROCESSING, "Processing");
+        // Press starts capture immediately while idle. A short release keeps
+        // the click-toggled capture; a held release ends it (ptt_hold.h).
+        const bool release_edge = event == BSP_BTN_RELEASE;
+        // The worker sets finishing before it clears recording.
+        const bool recording = s_recording;
+        const ptt_up_cmd_t cmd = ptt_up_command(
+            edge, host_is_ready(), recording,
+            edge == BUTTON_EDGE_PRESS && capture_busy(), s_hold_capture, action);
+        // A long-press release reports no gesture action, so clear the hold
+        // mark on every release regardless of the resulting command.
+        if (release_edge) s_hold_capture = false;
+        switch (cmd) {
+        case PTT_UP_START_PRESS: start_capture(duration_ms); break;
+        case PTT_UP_STOP_CLICK: stop_capture(DD_REASON_UP, duration_ms); break;
+        case PTT_UP_STOP_HOLD: stop_capture(DD_REASON_UP_RELEASE, duration_ms); break;
+        case PTT_UP_BLOCKED:
+            device_diag_emit(DD_START_BLOCKED, s_session, diagnostic_flags(),
+                             s_connection_epoch, s_queued_frames, duration_ms, 0, 0, 0, 0);
+            ui_status_set_state(UI_STATUS_PROCESSING, "Wait for result");
+            break;
+        default:
+            break;
         }
         return;
     }
+    if (action == BUTTON_ACTION_NONE) return;
     if (button == BSP_BTN_DOWN && action == BUTTON_ACTION_CLICK) {
         if (!host_is_ready()) return;
         send_button_event(button, "click", 0);
@@ -862,6 +890,7 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
                          (unsigned long)s_session, s_recording);
                 s_recording = false;
                 s_stop_requested = false;
+                s_hold_capture = false;
                 ui_status_set_state(UI_STATUS_ERROR, "Try again");
             }
         }
@@ -942,7 +971,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGW(TAG, "Disconnected reason=%d session=%lu recording=%u", event->disconnect.reason,
                  (unsigned long)s_session, s_recording);
         ++s_connection_epoch;
-        s_recording = false; s_stop_requested = false; s_host_ready = false;
+        s_recording = false; s_stop_requested = false; s_hold_capture = false;
+        s_host_ready = false;
         s_result_pending = false; s_finishing = false;
         s_control_subscribed = false; s_audio_subscribed = false; s_conn = NO_CONN;
         s_hello_sent = false; s_link_parameters_requested = false;

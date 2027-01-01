@@ -27,7 +27,7 @@ text insertion.
 
 - A two-second Vokie sound plays once at startup and yields to voice capture.
 
-- Click-to-toggle voice capture from the top `UP` button.
+- Click-to-toggle voice capture from the top `UP` button; holding `UP` also captures while held and submits on release.
 - 16 kHz, 16-bit, mono microphone capture through the ES8311 codec.
 - Independent 20 ms IMA ADPCM frames transported over BLE notifications.
 - Host-controlled `READY`, `THINKING`, `SENT`, and error status display.
@@ -79,6 +79,7 @@ currently supported end-user path.
 | Control | Idle | During capture or result processing |
 | --- | --- | --- |
 | `UP` click | Start voice capture | Stop capture and submit |
+| `UP` long press | Start voice capture; release submits | Do not start a new capture (processing shows wait for result) |
 | `DOWN` click | Send Enter | Send Enter |
 | `OK` click | Delete one character | Cancel the active request |
 | `OK` long press | Clear input | Cancel the active request |

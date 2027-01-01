@@ -160,11 +160,11 @@ The audio worker owns stream open/read/write/pause/suspend. After the boot sound
 
 The UI worker uses event notifications and exact deadlines rather than a 200 ms poll. Identical host state/message updates do not reset the screen timeout. Screen-off pauses LVGL refresh, animation, and the 5 ms port tick; wake restores elapsed LVGL time. The timer handler stays enabled while its timers are paused, avoiding the LVGL 9.5 disabled-handler 1 ms loop. The port task can still wake at its 500 ms maximum interval. The LCD controller is not powered down.
 
-Power management permits 40–160 MHz dynamic scaling and automatic light sleep with tickless idle. BLE modem sleep uses the main crystal, with the main-crystal light-sleep option enabled; an external 32 kHz crystal is not assumed. The backlight uses the XTAL clock and holds a no-light-sleep lock while lit, preventing PWM flicker. ADC keys remain sampled every 20 ms with one debounce tick. The BSP exposes debounced PRESS/RELEASE plus legacy CLICK/DOUBLE/LONG events. Vokie acts on release and ignores delayed CLICK/DOUBLE; OK uses a separate 650 ms timer on ESP_TIMER_TASK to preserve long holds after rapid taps. Button timing and quick taps require board validation. BLE connection parameters are unchanged.
+Power management permits 40–160 MHz dynamic scaling and automatic light sleep with tickless idle. BLE modem sleep uses the main crystal, with the main-crystal light-sleep option enabled; an external 32 kHz crystal is not assumed. The backlight uses the XTAL clock and holds a no-light-sleep lock while lit, preventing PWM flicker. ADC keys remain sampled every 20 ms with one debounce tick. The BSP exposes debounced PRESS/RELEASE plus legacy CLICK/DOUBLE/LONG events. Vokie acts on debounced press/release events and ignores delayed CLICK/DOUBLE. OK uses an independent 650 ms timer on ESP_TIMER_TASK to preserve long presses after rapid taps. An idle UP press starts capture immediately; releasing before 650 ms keeps the click-toggled capture running, and releasing at or after 650 ms ends and submits it. Releasing OK after a long action does not delete. Button timing and quick taps require board validation. BLE connection parameters are unchanged.
 
 USB Serial/JTAG standby (`main/usb_standby.c`) polls the bus every two seconds and, while a host keeps it active, holds both a no-light-sleep lock and an 80 MHz APB-frequency lock (`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` remains as the fast in-driver path). The APB floor keeps BBPLL powered for the USB PHY when dynamic scaling reaches the 40 MHz floor, and a five-second release grace retains the locks over brief SOF gaps. The cause of the earlier isolated disconnect is unconfirmed. A bus that stays silent or unplugged for five seconds permits battery light sleep again. Unplug USB to exercise battery standby; USB logging is not a valid light-sleep current measurement. Host suspend/replug behavior requires separate hardware acceptance.
 
-Measure battery-side current with USB/debugging disconnected, for disconnected/off, connected/off, lit idle, and recording states. Verify first-word audio, boot interruption, at least 20 idle/record cycles, all three keys and long press, disconnect/reconnect, unchanged brightness deadlines, and no persistent PM locks after idle. A build or host test does not establish measured current savings.
+Measure battery-side current with USB/debugging disconnected, for disconnected/off, connected/off, lit idle, and recording states. Verify first-word audio, boot interruption, at least 20 idle/record cycles, all three keys and long press (including UP hold start and release end), disconnect/reconnect, unchanged brightness deadlines, and no persistent PM locks after idle. A build or host test does not establish measured current savings.
 
 ## 9. CW2017 fuel gauge
 
@@ -237,7 +237,7 @@ General board acceptance for this firmware:
 - Stable USB Serial/JTAG logs without reboot loops, assertions, watchdogs, or persistent errors.
 - I2C scan sees ES8311 at `0x18` and, when fitted, CW2017 at `0x63`.
 - A host sees `Vokie Passport`, connects, subscribes to Control and Audio, and receives `hello`.
-- `UP` starts/stops capture, `DOWN` sends Enter, and `OK` deletes, cancels, or clears according to the documented state.
+- An idle `UP` press starts capture immediately; a short release keeps recording and a held release submits it; `DOWN` sends Enter, and `OK` deletes, cancels, or clears according to the documented state.
 - Non-zero microphone audio is captured at 16 kHz and arrives as reassembled IMA ADPCM frames.
 - Backlight returns to the active level on a key action and follows the dim/off timeout policy.
 - Repeated connect, record, submit, cancel, and disconnect cycles do not leak heap, tasks, timers, or objects.
@@ -246,7 +246,7 @@ General board acceptance for this firmware:
 | --- | --- |
 | Pin/I2C | scan, all shared devices, boot straps, USB logs |
 | LCD | color blocks, orientation, clipping, inversion, byte order, backlight levels |
-| ADC/buttons | released and pressed mV, UP/DOWN/OK click/long events, margin across battery levels |
+| ADC/buttons | released and pressed mV, UP/DOWN/OK click/long events, UP hold start and release end, margin across battery levels |
 | Codec/I2S | non-zero 16 kHz capture, correct frame timing, format setup, disconnect/stop behavior |
 | Battery | plausible SOC/voltage, 0/20/21/100%, voltage fallback and unknown display, read-failure recovery, missing-device startup, no overlap with key hints, unchanged backlight timeout, stable concurrent recording |
 | Bluetooth LE | `Vokie Passport` advertising, connection, subscriptions, hello, notifications, reconnect |

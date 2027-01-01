@@ -25,7 +25,7 @@ EVENT_NAMES = {
 }
 REASONS = ['none', 'up_button', 'ok_click', 'ok_long', 'host_error', 'disconnect',
            'transport_error', 'audio_pause', 'audio_open', 'audio_read', 'mtu',
-           'start_tx', 'session_changed']
+           'start_tx', 'session_changed', 'up_release']
 
 
 def seed_header(size: int = SIZE) -> bytes:

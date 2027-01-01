@@ -27,11 +27,11 @@ text insertion.
 
 - A two-second Vokie sound plays once at startup and yields to voice capture.
 
-- Click-to-toggle voice capture from the top `UP` button.
+- Click-to-toggle voice capture from the top `UP` button; holding `UP` also captures while held and submits on release.
 - 16 kHz, 16-bit, mono microphone capture through the ES8311 codec.
 - Independent 20 ms IMA ADPCM frames transported over BLE notifications.
 - Host-controlled `READY`, `THINKING`, `SENT`, and error status display.
-- Physical controls for send, delete, clear, and cancellation.
+- Physical controls for send, delete, clear, and cancellation, plus a `DOWN` long-press toggle for optional auto-send after a successful result.
 - Screen-off standby closes idle audio, pauses UI timers, and permits automatic light sleep while keeping BLE available.
 - Three-stage backlight policy: 65% active, 18% after 3 seconds, off after
   20 seconds; processing uses 38%.
@@ -79,12 +79,18 @@ currently supported end-user path.
 | Control | Idle | During capture or result processing |
 | --- | --- | --- |
 | `UP` click | Start voice capture | Stop capture and submit |
+| `UP` long press | Start voice capture; release submits | Do not start a new capture (processing shows wait for result) |
 | `DOWN` click | Send Enter | Send Enter |
+| `DOWN` long press (1 s) | Toggle auto-send | Toggle auto-send |
 | `OK` click | Delete one character | Cancel the active request |
 | `OK` long press | Clear input | Cancel the active request |
 
-The button action rail appears briefly after a physical key action. Any key
-wakes the backlight immediately.
+Auto-send is off at boot. While enabled, the top-left `AUTO SEND` marker stays
+visible; after a successful result and the host's following `ready` state, the
+device sends one Enter. A `DOWN` press shorter than 1 second still sends Enter;
+holding `DOWN` for 1 second toggles auto-send without sending Enter. The button
+action rail appears briefly after a physical key action. Any key wakes the
+backlight immediately.
 
 ## Build and flash
 

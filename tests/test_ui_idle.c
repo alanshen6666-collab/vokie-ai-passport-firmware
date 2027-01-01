@@ -48,5 +48,17 @@ int main(void)
     int64_t late = (1LL << 40);
     ui_idle_set_state(&s, UI_STATUS_READY, "Ready", late);
     assert(ui_idle_brightness(&s, late + 20 * sec) == 0);
+    // A local auto-send toggle wakes the display and only changes the detail
+    // text; host state transitions still overwrite that message normally.
+    assert(ui_idle_set_auto_send(&s, true, "Auto-send ON", late + 30 * sec));
+    assert(s.auto_send && s.state == UI_STATUS_READY);
+    assert(strcmp(s.message, "Auto-send ON") == 0);
+    assert(ui_idle_brightness(&s, late + 30 * sec) == 65);
+    assert(!ui_idle_set_auto_send(&s, true, "ignored", late + 31 * sec));
+    assert(strcmp(s.message, "Auto-send ON") == 0);
+    assert(ui_idle_set_auto_send(&s, false, "Auto-send OFF", late + 32 * sec));
+    assert(!s.auto_send && strcmp(s.message, "Auto-send OFF") == 0);
+    ui_idle_touch(&s, UI_STATUS_HINT_SEND, late + 32 * sec);
+    assert(ui_idle_hints(&s, late + 32 * sec) == UI_STATUS_HINT_SEND);
     puts("UI idle policy tests: PASS");
 }

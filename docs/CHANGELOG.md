@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+- Limit auto-send to one attempt per normally submitted PTT session. Cancellation, failed capture, and repeated host status updates cannot grant another attempt. Show `Auto-send failed` if Enter cannot be queued.
+
+- Add optional auto-send toggled by a 1000 ms `DOWN` long press. When enabled, a completed PTT result triggers one synthetic `DOWN` click after `host_state` `success` followed by `ready`, reusing the host's existing Enter mapping; the screen shows a persistent `AUTO SEND` marker and toggle feedback. Defaults to off at boot, preserves `DOWN` click and the BLE V1 wire format, and leaves non-enabled behavior unchanged.
+
+- Add hold-to-talk on `UP`: pressing `UP` while idle starts capture immediately so the first spoken word is not lost, a short release keeps the click-toggled capture running, and releasing after 650 ms finishes the current frame and submits the recording. Click-to-toggle, the BLE V1 protocol, and host behavior are unchanged.
+
+- Show `Wait for result` on `UP` press while busy. When auto-send is enabled, keep the next recording blocked until the previous result's `ready` is handled and the Enter notification is attempted.
+
 - Request a fixed 15 ms BLE interval for the 20 ms audio cadence instead of allowing Windows to retain 30 ms. Record separate MSYS pool snapshots so an exhausted ATT-header pool is distinguishable from audio-payload exhaustion. Keep retry deadlines, buffer counts and BLE V1 unchanged; verify the central's actual interval and repeat device voice acceptance.
 
 - Allocate audio from the existing larger MSYS pool with explicit header room, preserving the smaller pool for control and RX. Fix allocation failures with unused large blocks caused by the zero-size best-fit helper; retain the 12/24 buffer counts and existing retry limits. Add ownership/capacity regression tests and validate the pinned pool configuration.

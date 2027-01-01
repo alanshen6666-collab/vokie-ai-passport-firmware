@@ -46,7 +46,7 @@ Only reusable hardware capabilities belong in the BSP. Document blocking behavio
 - Hold `bsp_lvgl_lock()` whenever non-LVGL context accesses LVGL objects.
 - Button callbacks dispatch lightweight events only; move audio, storage, networking, and other slow work to worker tasks.
 - Stop tasks and timers that may access a page before deleting its screen.
-- Preserve the Vokie button contract unless the change explicitly redefines it: `UP` click starts/stops capture, `UP` hold starts capture and ends it on release, `DOWN` sends Enter, `OK` deletes or cancels, and `OK` long-press clears input when idle.
+- Preserve the Vokie button contract unless the change explicitly redefines it: `UP` click starts/stops capture, `UP` hold starts capture and ends it on release, `DOWN` click sends Enter, `DOWN` long-press toggles the local auto-send option and never sends Enter, `OK` deletes or cancels, and `OK` long-press clears input when idle.
 - Preserve the `ui_status` visual states and backlight policy unless the product requirement changes them. Keep status updates on the LVGL context and do not introduce a historical menu or demo page into the current application.
 - If a feature displays battery state, use the BSP battery API and degrade gracefully when the reading is unavailable; do not duplicate board constants in application code.
 - Budget internal RAM for images, fonts, networking, audio, LVGL, and task stacks; this board has no PSRAM.

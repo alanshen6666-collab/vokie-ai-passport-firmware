@@ -12,6 +12,7 @@ typedef struct {
     ui_status_state_t state;
     ui_status_hint_t hints;
     bool hints_from_key;
+    bool auto_send;
     int64_t last_touch_us;
     int64_t hints_deadline_us;
     uint32_t revision;
@@ -46,6 +47,21 @@ static inline void ui_idle_touch(ui_idle_t *s, ui_status_hint_t hint, int64_t no
     s->hints = hint;
     s->hints_from_key = true;
     ++s->revision;
+}
+
+// Auto-send is a local option toggled by a physical key, so it wakes the
+// display and replaces only the supporting detail text, not the host state.
+static inline bool ui_idle_set_auto_send(ui_idle_t *s, bool enabled,
+                                         const char *message, int64_t now)
+{
+    if (s->auto_send == enabled) return false;
+    s->auto_send = enabled;
+    char text[sizeof(s->message)] = {0};
+    if (message) strncpy(text, message, sizeof(text) - 1);
+    memcpy(s->message, text, sizeof(text));
+    s->last_touch_us = now;
+    ++s->revision;
+    return true;
 }
 
 // Identical host updates must not continually wake an otherwise idle device.

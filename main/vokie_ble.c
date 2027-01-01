@@ -6,6 +6,7 @@
 #include "bsp_button.h"
 #include "button_gesture.h"
 #include "ptt_hold.h"
+#include "auto_send.h"
 #include "ble_tx_retry.h"
 #include "ble_capture_end.h"
 #include "ble_audio_mbuf.h"
@@ -70,10 +71,16 @@ static volatile bool s_hold_capture;
 static volatile uint32_t s_session;
 static volatile uint32_t s_control_seq;
 static volatile uint32_t s_button_seq;
+static portMUX_TYPE s_button_seq_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_audio_task;
 static bool s_started;
 static button_gesture_t s_button_gestures[3];
 static esp_timer_handle_t s_ok_hold_timer;
+static esp_timer_handle_t s_down_hold_timer;
+static auto_send_down_t s_down_auto_send; // Button timer task only.
+static portMUX_TYPE s_auto_send_lock = portMUX_INITIALIZER_UNLOCKED;
+static auto_send_result_t s_auto_result;
+static bool s_auto_send;
 static volatile uint32_t s_connection_epoch = 1;
 static bool s_hello_sent;
 static bool s_link_parameters_requested;
@@ -161,18 +168,31 @@ static const char *button_name(bsp_btn_t button)
     }
 }
 
-static void send_button_event(bsp_btn_t button, const char *event,
+static int send_button_event(bsp_btn_t button, const char *event,
                               uint32_t duration_ms)
 {
-    if (s_conn == NO_CONN || !s_host_ready) return;
+    if (!host_is_ready()) return BLE_HS_ENOTCONN;
+    // Physical button events and auto-send both increment the sequence from
+    // different tasks; a unique seq keeps host deduplication correct.
+    taskENTER_CRITICAL(&s_button_seq_lock);
+    const uint32_t seq = ++s_button_seq;
+    taskEXIT_CRITICAL(&s_button_seq_lock);
     char json[MAX_CONTROL + 1];
     snprintf(json, sizeof(json),
              "{\"v\":1,\"type\":\"button_event\",\"button\":\"%s\",\"event\":\"%s\",\"durationMs\":%lu,\"seq\":%lu}",
              button_name(button), event, (unsigned long)duration_ms,
-             (unsigned long)++s_button_seq);
+             (unsigned long)seq);
     int rc = notify_control(json);
     device_diag_emit(DD_BUTTON_SEND, s_session, button, !strcmp(event, "long"), duration_ms,
-                     rc, s_button_seq, diagnostic_flags(), s_connection_epoch, 0);
+                     rc, seq, diagnostic_flags(), s_connection_epoch, 0);
+    return rc;
+}
+
+static void cancel_auto_result(void)
+{
+    taskENTER_CRITICAL(&s_auto_send_lock);
+    auto_send_cancel(&s_auto_result);
+    taskEXIT_CRITICAL(&s_auto_send_lock);
 }
 
 static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user);
@@ -182,6 +202,14 @@ static void ok_hold_expired(void *arg)
     (void)arg;
     // Both this timer and the button driver's callbacks run on ESP_TIMER_TASK.
     button_cb(BSP_BTN_OK, BSP_BTN_LONG, NULL);
+}
+
+static void down_hold_expired(void *arg)
+{
+    (void)arg;
+    // Same timer context as the OK hold timer. Auto-send policy suppresses
+    // duplicates between this one-shot and the driver's LONG callback.
+    button_cb(BSP_BTN_DOWN, BSP_BTN_LONG, NULL);
 }
 
 static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg);
@@ -385,6 +413,10 @@ static int finish_capture(uint32_t session, uint32_t epoch, uint32_t frames, con
     s_stop_requested = false;
     s_hold_capture = false;
     const ble_capture_end_result_t result = ble_capture_end(&ops, error == NULL);
+    taskENTER_CRITICAL(&s_auto_send_lock);
+    auto_send_finish(&s_auto_result, session, epoch,
+                     !error && !result.cancelled && result.notify_rc == 0);
+    taskEXIT_CRITICAL(&s_auto_send_lock);
     device_diag_emit(DD_END_DELIVERY, session, error != NULL, result.notify_rc,
                      result.cancelled, result.disconnect_requested, result.disconnect_rc,
                      frames, epoch, diagnostic_flags());
@@ -690,7 +722,11 @@ static void audio_task(void *arg)
 
 static bool capture_busy(void)
 {
-    return s_finishing || s_result_pending;
+    taskENTER_CRITICAL(&s_auto_send_lock);
+    const bool busy = s_finishing || s_result_pending ||
+                      auto_send_waiting_ready(&s_auto_result, s_auto_send);
+    taskEXIT_CRITICAL(&s_auto_send_lock);
+    return busy;
 }
 
 static void start_capture(uint32_t duration_ms)
@@ -704,6 +740,9 @@ static void start_capture(uint32_t duration_ms)
     device_diag_emit(DD_START_REQUEST, s_session, s_connection_epoch, duration_ms,
                      diagnostic_flags(), 0, 0, 0, 0, 0);
     s_hold_capture = true;
+    taskENTER_CRITICAL(&s_auto_send_lock);
+    auto_send_begin(&s_auto_result, s_session, s_connection_epoch);
+    taskEXIT_CRITICAL(&s_auto_send_lock);
     s_recording = true;
     ui_status_set_state(UI_STATUS_RECORDING, "Listening");
     if (s_audio_task) xTaskNotifyGive(s_audio_task);
@@ -716,6 +755,16 @@ static void stop_capture(uint32_t reason, uint32_t duration_ms)
                      diagnostic_flags(), s_connection_epoch, duration_ms, 0, 0, 0);
     s_stop_requested = true;
     ui_status_set_state(UI_STATUS_PROCESSING, "Processing");
+}
+
+static void toggle_auto_send(void)
+{
+    taskENTER_CRITICAL(&s_auto_send_lock);
+    s_auto_send = !s_auto_send;
+    const bool enabled = s_auto_send;
+    taskEXIT_CRITICAL(&s_auto_send_lock);
+    ui_status_set_auto_send(enabled);
+    ESP_LOGI(TAG, "Auto-send %s", enabled ? "enabled" : "disabled");
 }
 
 static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
@@ -731,6 +780,38 @@ static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
     }
     const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     const uint32_t context = host_is_ready() ? s_connection_epoch : 0;
+    if (button == BSP_BTN_DOWN) {
+        auto_send_down_cmd_t down_cmd = AUTO_SEND_DOWN_NONE;
+        if (edge == BUTTON_EDGE_PRESS) {
+            if (auto_send_down_press(&s_down_auto_send, now_ms, context)) {
+                ui_status_touch(UI_STATUS_HINT_SEND);
+                (void)esp_timer_stop(s_down_hold_timer);
+                esp_err_t err = esp_timer_start_once(s_down_hold_timer,
+                                                     AUTO_SEND_DOWN_LONG_MS * 1000);
+                if (err != ESP_OK) ESP_LOGW(TAG, "DOWN hold timer: %s",
+                                            esp_err_to_name(err));
+            }
+        } else if (edge == BUTTON_EDGE_LONG) {
+            if (auto_send_down_expire(&s_down_auto_send, now_ms, AUTO_SEND_DOWN_LONG_MS))
+                down_cmd = AUTO_SEND_DOWN_TOGGLE;
+        } else if (edge == BUTTON_EDGE_RELEASE) {
+            (void)esp_timer_stop(s_down_hold_timer);
+            down_cmd = auto_send_down_release(&s_down_auto_send, now_ms, context,
+                                              AUTO_SEND_DOWN_LONG_MS);
+        }
+        const button_action_t down_action = down_cmd == AUTO_SEND_DOWN_TOGGLE ? BUTTON_ACTION_LONG :
+            down_cmd == AUTO_SEND_DOWN_CLICK ? BUTTON_ACTION_CLICK : BUTTON_ACTION_NONE;
+        device_diag_emit(DD_BUTTON, s_session, button, edge, down_action,
+                         now_ms - s_down_auto_send.started_ms, diagnostic_flags(),
+                         context, s_down_auto_send.context, s_stop_reason);
+        if (down_cmd == AUTO_SEND_DOWN_TOGGLE) {
+            toggle_auto_send();
+        } else if (down_cmd == AUTO_SEND_DOWN_CLICK && host_is_ready()) {
+            send_button_event(button, "click", 0);
+            ui_status_set_state(UI_STATUS_READY, "Send message");
+        }
+        return;
+    }
     button_gesture_t *gesture = &s_button_gestures[button];
     if (button == BSP_BTN_UP && edge == BUTTON_EDGE_PRESS && gesture->pressed) return;
     button_action_t action = button_gesture_update(gesture, edge, now_ms,
@@ -749,7 +830,6 @@ static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
     if (event == BSP_BTN_PRESS) {
         switch (button) {
         case BSP_BTN_UP: ui_status_touch(UI_STATUS_HINT_VOICE); break;
-        case BSP_BTN_DOWN: ui_status_touch(UI_STATUS_HINT_SEND); break;
         case BSP_BTN_OK: ui_status_touch(UI_STATUS_HINT_UNDO); break;
         default: break;
         }
@@ -781,14 +861,10 @@ static void button_cb(bsp_btn_t button, bsp_btn_ev_t event, void *user)
         return;
     }
     if (action == BUTTON_ACTION_NONE) return;
-    if (button == BSP_BTN_DOWN && action == BUTTON_ACTION_CLICK) {
-        if (!host_is_ready()) return;
-        send_button_event(button, "click", 0);
-        ui_status_set_state(UI_STATUS_READY, "Send message");
-        return;
-    }
     if (button == BSP_BTN_OK) {
         if (!host_is_ready()) return;
+        // OK cancels through the host's processing/paste window as well.
+        cancel_auto_result();
         if (action == BUTTON_ACTION_LONG) {
             // While a voice request is still being captured, the edit button is
             // an ESC/cancel gesture. The Worker owns the full cloud/paste
@@ -858,6 +934,10 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
         request_audio_link();
         ui_status_set_state(UI_STATUS_READY, "Ready");
     } else if (cJSON_IsString(type) && strcmp(type->valuestring, "host_state") == 0) {
+        if (conn != s_conn) {
+            cJSON_Delete(root);
+            return BLE_ATT_ERR_UNLIKELY;
+        }
         const cJSON *state = cJSON_GetObjectItem(root, "state");
         if (cJSON_IsString(state)) {
             const uint32_t state_id = !strcmp(state->valuestring, "ready") ? 1 :
@@ -871,8 +951,27 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
                              s_connection_epoch, category, hash, length, s_stop_reason);
             if (strcmp(state->valuestring, "ready") == 0) {
                 s_host_ready = true;
-                if (!s_recording) s_result_pending = false;
-                if (!s_recording && !s_finishing) ui_status_set_state(UI_STATUS_READY, "Ready");
+                bool trigger_auto_send = false;
+                if (!s_recording) {
+                    taskENTER_CRITICAL(&s_auto_send_lock);
+                    trigger_auto_send = auto_send_consume(
+                        &s_auto_result, s_session, s_connection_epoch, s_auto_send,
+                        host_is_ready() && s_control_subscribed && s_audio_subscribed);
+                    // Keep UP blocked until the Enter notification is queued.
+                    s_result_pending = trigger_auto_send;
+                    taskEXIT_CRITICAL(&s_auto_send_lock);
+                }
+                if (trigger_auto_send) {
+                    ESP_LOGI(TAG, "Auto-send session=%lu: sending Enter",
+                             (unsigned long)s_session);
+                    if (send_button_event(BSP_BTN_DOWN, "click", 0) != 0)
+                        ui_status_set_state(UI_STATUS_ERROR, "Auto-send failed");
+                    else
+                        ui_status_set_state(UI_STATUS_SUCCESS, "Sent");
+                    s_result_pending = false;
+                } else if (!s_recording && !s_finishing) {
+                    ui_status_set_state(UI_STATUS_READY, "Ready");
+                }
             } else if (strcmp(state->valuestring, "recording") == 0) {
                 ui_status_set_state(UI_STATUS_RECORDING, "Listening");
             } else if (strcmp(state->valuestring, "processing") == 0) {
@@ -880,10 +979,14 @@ static int access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
                 ui_status_set_state(UI_STATUS_PROCESSING, "Processing");
             } else if (strcmp(state->valuestring, "success") == 0) {
                 if (!s_recording) {
+                    taskENTER_CRITICAL(&s_auto_send_lock);
+                    auto_send_mark_success(&s_auto_result, s_session, s_connection_epoch);
                     s_result_pending = false;
+                    taskEXIT_CRITICAL(&s_auto_send_lock);
                     ui_status_set_state(UI_STATUS_SUCCESS, "Sent");
                 }
             } else if (strcmp(state->valuestring, "error") == 0) {
+                cancel_auto_result();
                 s_result_pending = false;
                 s_stop_reason = DD_REASON_HOST_ERROR;
                 ESP_LOGW(TAG, "Host reported error session=%lu recording=%u; cancelling capture",
@@ -939,6 +1042,7 @@ static void on_sync(void)
 }
 static void on_reset(int reason)
 {
+    cancel_auto_result();
     device_diag_emit(DD_NIMBLE_RESET, s_session, reason, diagnostic_flags(), s_connection_epoch, 0, 0, 0, 0, 0);
     ESP_LOGE(TAG, "NimBLE reset %d", reason);
 }
@@ -952,6 +1056,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                          event->connect.status == 0 ? event->connect.conn_handle : NO_CONN,
                          s_connection_epoch, diagnostic_flags(), 0, 0, 0, 0);
         if (event->connect.status == 0) {
+            cancel_auto_result();
             ++s_connection_epoch;
             s_conn = event->connect.conn_handle;
             s_host_ready = false; s_control_subscribed = false; s_audio_subscribed = false;
@@ -965,6 +1070,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             advertise();
         }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        cancel_auto_result();
         device_diag_emit(DD_DISCONNECT, s_session, event->disconnect.reason, diagnostic_flags(),
                          s_connection_epoch, s_queued_frames, 0, 0, 0, 0);
         s_stop_reason = DD_REASON_DISCONNECT;
@@ -991,6 +1097,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "Subscribe handle=%u notify=%u control=%u audio=%u", event->subscribe.attr_handle,
                  event->subscribe.cur_notify, s_control_subscribed, s_audio_subscribed);
         if (!s_control_subscribed || !s_audio_subscribed) {
+            cancel_auto_result();
             s_hello_sent = false;
             if (s_recording) ESP_LOGW(TAG, "Subscription removed during capture session=%lu", (unsigned long)s_session);
         } else if (!s_hello_sent) {
@@ -1037,6 +1144,13 @@ esp_err_t vokie_ble_start(void)
             .callback = ok_hold_expired, .name = "ok_hold",
         };
         err = esp_timer_create(&timer, &s_ok_hold_timer);
+        if (err != ESP_OK) return err;
+    }
+    if (!s_down_hold_timer) {
+        const esp_timer_create_args_t timer = {
+            .callback = down_hold_expired, .name = "down_hold",
+        };
+        err = esp_timer_create(&timer, &s_down_hold_timer);
         if (err != ESP_OK) return err;
     }
     if (bsp_button_init(button_cb, NULL) != ESP_OK) return ESP_FAIL;

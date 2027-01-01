@@ -66,6 +66,9 @@ run_static_checks() {
         tests/test_ptt_hold.c -o "${test_dir}/test_ptt_hold"
     "${test_dir}/test_ptt_hold"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_auto_send.c -o "${test_dir}/test_auto_send"
+    "${test_dir}/test_auto_send"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
         tests/test_ble_tx_retry.c main/ble_tx_retry.c \
         -o "${test_dir}/test_ble_tx_retry"
     "${test_dir}/test_ble_tx_retry"

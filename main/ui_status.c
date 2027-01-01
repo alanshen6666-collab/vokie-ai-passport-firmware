@@ -34,6 +34,8 @@
 #define UI_BATTERY_RIGHT_MARGIN 16
 #define UI_BATTERY_X (BSP_LCD_W - UI_BATTERY_RIGHT_MARGIN - UI_BATTERY_W)
 #define UI_BATTERY_Y 21
+#define UI_AUTO_SEND_X 16
+#define UI_AUTO_SEND_Y 22
 #define UI_LOGO_SIZE 64
 #define UI_LOGO_X ((BSP_LCD_W - UI_LOGO_SIZE) / 2)
 // Center the visible 55 px artwork on the SEND row at y=159.
@@ -56,6 +58,7 @@ static lv_obj_t *s_hint_panel;
 static lv_obj_t *s_hint_lines[3];
 static lv_obj_t *s_hint_labels[3];
 static lv_obj_t *s_battery;
+static lv_obj_t *s_auto_send;
 static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
 static ui_idle_t s_idle;
 static uint8_t s_backlight_level;
@@ -203,6 +206,15 @@ static void draw_battery(void)
     lv_obj_set_pos(s_battery, UI_BATTERY_X, UI_BATTERY_Y);
 }
 
+static void draw_auto_send(void)
+{
+    // Persistent top-left marker shown only while auto-send is enabled.
+    s_auto_send = label(s_screen, "AUTO SEND", &lv_font_montserrat_10,
+                        UI_BLUE, 0);
+    lv_obj_set_pos(s_auto_send, UI_AUTO_SEND_X, UI_AUTO_SEND_Y);
+    lv_obj_add_flag(s_auto_send, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void set_button_hints_visible(ui_status_hint_t hints)
 {
     if (!s_button_hints) return;
@@ -247,6 +259,10 @@ static void render_state(const ui_idle_t *state, ui_status_hint_t hints)
     lv_label_set_text(s_state, state_name(state->state));
     lv_obj_set_style_text_color(s_state, lv_color_hex(color), 0);
     lv_label_set_text(s_detail, state->message[0] ? state->message : "Vokie is ready");
+    if (s_auto_send) {
+        if (state->auto_send) lv_obj_remove_flag(s_auto_send, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_auto_send, LV_OBJ_FLAG_HIDDEN);
+    }
     set_button_hints_visible(hints);
     lv_obj_set_style_opa(s_screen, LV_OPA_COVER, 0);
 }
@@ -350,6 +366,7 @@ void ui_status_init(void)
     draw_vokie();
     draw_button_rail();
     draw_battery();
+    draw_auto_send();
 
     s_state = label(s_screen, "", &lv_font_montserrat_20, UI_BLUE, UI_CONTENT_W);
     lv_obj_set_pos(s_state, UI_CONTENT_X, UI_STATE_Y);
@@ -385,6 +402,21 @@ void ui_status_set_state(ui_status_state_t state, const char *message)
 {
     taskENTER_CRITICAL(&s_state_lock);
     const bool changed = ui_idle_set_state(&s_idle, state, message, esp_timer_get_time());
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (changed && s_task) xTaskNotifyGive(s_task);
+}
+
+void ui_status_set_auto_send(bool enabled)
+{
+    bool changed;
+    taskENTER_CRITICAL(&s_state_lock);
+    changed = s_idle.auto_send != enabled;
+    if (changed) {
+        const int64_t now = esp_timer_get_time();
+        ui_idle_touch(&s_idle, UI_STATUS_HINT_SEND, now);
+        (void)ui_idle_set_auto_send(&s_idle, enabled,
+            enabled ? "Auto-send ON" : "Auto-send OFF", now);
+    }
     taskEXIT_CRITICAL(&s_state_lock);
     if (changed && s_task) xTaskNotifyGive(s_task);
 }
